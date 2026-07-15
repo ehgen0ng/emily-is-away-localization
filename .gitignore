@@ -1,0 +1,5 @@
+# System/editor files
+.DS_Store
+
+# Local copyrighted originals and temporary work files
+work/*
