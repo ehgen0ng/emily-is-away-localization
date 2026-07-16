@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "emily-is-away",
+  "display_name": "Emily Is Away",
+  "build_enabled": true,
+  "default_platform": "macos",
+  "platforms": {
+    "macos": {
+      "unity_font": {
+        "asset_file": "sharedassets0.assets",
+        "path_id": 38
+      },
+      "unity_text_assets": [
+        "level0",
+        "level1",
+        "level2"
+      ]
+    },
+    "windows": {
+      "unity_font": {
+        "asset_file": "sharedassets0.assets",
+        "path_id": 38
+      },
+      "unity_text_assets": [
+        "level0",
+        "level1",
+        "level2"
+      ]
+    },
+    "linux": {
+      "unity_font": {
+        "asset_file": "sharedassets0.assets",
+        "path_id": 38
+      },
+      "unity_text_assets": [
+        "level0",
+        "level1",
+        "level2"
+      ]
+    }
+  }
+}

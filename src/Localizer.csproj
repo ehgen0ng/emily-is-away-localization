@@ -4,9 +4,14 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="AssetsTools.NET" Version="3.0.4" />
     <PackageReference Include="Mono.Cecil" Version="0.11.6" />
+    <PackageReference Include="StbTrueTypeSharp" Version="1.26.12" />
+    <Reference Include="AssetsTools.NET.MonoCecil">
+      <HintPath>../lib/AssetsTools.NET/AssetsTools.NET.MonoCecil.dll</HintPath>
+    </Reference>
   </ItemGroup>
 </Project>

@@ -4,14 +4,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
-using AssetsTools.NET;
-using AssetsTools.NET.Extra;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 
 return LocalizerApp.Run(args);
 
-static class LocalizerApp
+internal static class LocalizerApp
 {
     private static readonly JsonWriterOptions JsonOptions = new()
     {
@@ -24,7 +22,7 @@ static class LocalizerApp
         try
         {
             var root = FindProjectRoot();
-            var command = args.Length == 0 ? "extract" : args[0].ToLowerInvariant();
+            var command = args.Length == 0 ? "help" : args[0].ToLowerInvariant();
             var commandArgs = args.Skip(1).ToArray();
 
             return command switch
@@ -33,9 +31,10 @@ static class LocalizerApp
                 "check" => Check(root, commandArgs),
                 "verify" => Verify(root, commandArgs),
                 "usage" => Usage(root, commandArgs),
+                "generate-font" => GenerateFont(root, commandArgs),
                 "build" => Build(root, commandArgs),
                 "help" or "--help" or "-h" => ShowHelp(),
-                _ => throw new LocalizerException($"未知命令：{command}"),
+                _ => throw new LocalizerException($"Unknown command: {command}"),
             };
         }
         catch (Exception exception) when (
@@ -46,49 +45,144 @@ static class LocalizerApp
                 or OverflowException
         )
         {
-            Console.Error.WriteLine($"错误：{exception.Message}");
+            Console.Error.WriteLine($"Error: {exception.Message}");
             return 1;
         }
     }
 
     private static int Extract(string root, string[] args)
     {
-        var (assemblyPath, outputPath) = ResolvePaths(root, args);
-        var catalog = CatalogReader.Build(assemblyPath);
+        if (args.Length is < 1 or > 3)
+        {
+            throw new LocalizerException(
+                "extract requires a game ID and optionally accepts a platform and output JSON path"
+            );
+        }
+
+        var profile = GameProfile.Load(root, args[0]);
+        var platform = profile.ResolvePlatform(args.Length >= 2 ? args[1] : null);
+        var paths = new GamePaths(root, profile, platform);
+        var outputPath = args.Length == 3
+            ? Path.GetFullPath(args[2], Environment.CurrentDirectory)
+            : paths.CatalogPath;
+        var catalog = CatalogReader.Build(paths.AssemblyPath);
         WriteAtomically(outputPath, Render(catalog));
-        Console.WriteLine($"已提取 {catalog.Strings.Count} 条文本：{outputPath}");
+        Console.WriteLine(
+            $"{profile.Id}/{platform}: extracted {catalog.Strings.Count} strings to {outputPath}"
+        );
+
+        var unityTextAssets =
+            profile.Platforms[platform].UnityTextAssets;
+        if (unityTextAssets.Count != 0)
+        {
+            var unityCatalog = UnityTextCatalogReader.Build(
+                paths.DataDirectory,
+                paths.ManagedDirectory,
+                paths.UnityClassDatabasePath,
+                unityTextAssets
+            );
+            WriteAtomically(
+                paths.UnityCatalogPath,
+                UnityTextCatalogReader.Render(unityCatalog)
+            );
+            Console.WriteLine(
+                $"{profile.Id}/{platform}: extracted "
+                    + $"{unityCatalog.Strings.Count} Unity text strings to "
+                    + paths.UnityCatalogPath
+            );
+        }
         return 0;
     }
 
     private static int Check(string root, string[] args)
     {
-        var (assemblyPath, outputPath) = ResolvePaths(root, args);
-        if (!File.Exists(outputPath))
+        if (args.Length is < 1 or > 2)
         {
-            throw new LocalizerException($"目录文件不存在：{outputPath}");
+            throw new LocalizerException(
+                "check requires a game ID and optionally accepts a catalog JSON path"
+            );
         }
 
-        var expected = Render(CatalogReader.Build(assemblyPath));
+        var profile = GameProfile.Load(root, args[0]);
+        if (args.Length == 2 && profile.Platforms.ContainsKey(args[1]))
+        {
+            throw new LocalizerException(
+                $"check always uses default_platform '{profile.DefaultPlatform}'; "
+                    + $"run 'verify {profile.Id}' to compare platforms"
+            );
+        }
+
+        var platform = profile.DefaultPlatform;
+        var paths = new GamePaths(root, profile, platform);
+        var outputPath = args.Length == 2
+            ? Path.GetFullPath(args[1], Environment.CurrentDirectory)
+            : paths.CatalogPath;
+        if (!File.Exists(outputPath))
+        {
+            throw new LocalizerException($"Catalog file not found: {outputPath}");
+        }
+
+        var expected = Render(CatalogReader.Build(paths.AssemblyPath));
         var actual = File.ReadAllText(outputPath, Encoding.UTF8);
         if (!string.Equals(actual, expected, StringComparison.Ordinal))
         {
-            throw new LocalizerException($"目录不是最新结果：{outputPath}");
+            throw new LocalizerException($"Catalog is out of date: {outputPath}");
         }
 
-        Console.WriteLine("目录校验通过");
+        var unityTextAssets =
+            profile.Platforms[platform].UnityTextAssets;
+        if (unityTextAssets.Count != 0)
+        {
+            if (!File.Exists(paths.UnityCatalogPath))
+            {
+                throw new LocalizerException(
+                    $"Unity text catalog file not found: "
+                        + paths.UnityCatalogPath
+                );
+            }
+
+            var expectedUnityCatalog = UnityTextCatalogReader.Render(
+                UnityTextCatalogReader.Build(
+                    paths.DataDirectory,
+                    paths.ManagedDirectory,
+                    paths.UnityClassDatabasePath,
+                    unityTextAssets
+                )
+            );
+            var actualUnityCatalog = File.ReadAllText(
+                paths.UnityCatalogPath,
+                Encoding.UTF8
+            );
+            if (
+                !string.Equals(
+                    actualUnityCatalog,
+                    expectedUnityCatalog,
+                    StringComparison.Ordinal
+                )
+            )
+            {
+                throw new LocalizerException(
+                    $"Unity text catalog is out of date: "
+                        + paths.UnityCatalogPath
+                );
+            }
+        }
+
+        Console.WriteLine($"{profile.Id}/{platform}: catalog check passed");
         return 0;
     }
 
     private static int Verify(string root, string[] args)
     {
-        if (args.Length != 0)
+        if (args.Length != 1)
         {
-            throw new LocalizerException("verify 命令不接受额外参数");
+            throw new LocalizerException("verify requires exactly one game ID");
         }
 
-        var assemblyPaths = new[] { "macos", "windows", "linux" }.ToDictionary(
+        var profile = GameProfile.Load(root, args[0]);
+        var assemblyPaths = profile.Platforms.Keys.ToDictionary(
             platform => platform,
-            platform => PlatformAssembly(root, platform),
+            platform => new GamePaths(root, profile, platform).AssemblyPath,
             StringComparer.Ordinal
         );
 
@@ -97,7 +191,7 @@ static class LocalizerApp
             item => CatalogReader.Build(item.Value),
             StringComparer.Ordinal
         );
-        var reference = catalogs["macos"];
+        var reference = catalogs[profile.DefaultPlatform];
         var failed = false;
 
         foreach (var (platform, catalog) in catalogs)
@@ -117,30 +211,36 @@ static class LocalizerApp
 
         if (failed)
         {
-            throw new LocalizerException("三平台文本不一致");
+            throw new LocalizerException($"Platform strings differ for {profile.DisplayName}");
         }
 
-        Console.WriteLine("三平台文本验证通过，Mac 为默认基准");
+        Console.WriteLine(
+            $"Platform string verification passed for {profile.DisplayName}; "
+                + $"{profile.DefaultPlatform} is the default reference"
+        );
         return 0;
     }
 
     private static int Usage(string root, string[] args)
     {
-        if (args.Length is < 1 or > 2)
+        if (args.Length is < 2 or > 3)
         {
-            throw new LocalizerException("usage 需要字符串 ID，并可选接受一个平台");
+            throw new LocalizerException(
+                "usage requires a game ID and string ID and optionally accepts a platform"
+            );
         }
 
-        var id = args[0];
-        var platform = args.Length == 2 ? NormalizePlatform(args[1]) : "macos";
-        var assemblyPath = PlatformAssembly(root, platform);
-        var catalog = CatalogReader.Build(assemblyPath);
+        var profile = GameProfile.Load(root, args[0]);
+        var id = args[1];
+        var platform = profile.ResolvePlatform(args.Length == 3 ? args[2] : null);
+        var paths = new GamePaths(root, profile, platform);
+        var catalog = CatalogReader.Build(paths.AssemblyPath);
         if (!catalog.Strings.TryGetValue(id, out var text))
         {
-            throw new LocalizerException($"字符串 ID 不存在：{id}");
+            throw new LocalizerException($"String ID not found: {id}");
         }
 
-        var usages = CecilAssembly.FindUsages(assemblyPath, text);
+        var usages = CecilAssembly.FindUsages(paths.AssemblyPath, text);
         Console.WriteLine($"{id}: {EscapeForConsole(text)}");
         foreach (var usage in usages)
         {
@@ -149,75 +249,284 @@ static class LocalizerApp
 
         if (usages.Count == 0)
         {
-            throw new LocalizerException("该字符串没有在任何 ldstr 指令中使用");
+            throw new LocalizerException("The string is not used by any ldstr instruction");
         }
 
         return 0;
     }
 
-    private static int Build(string root, string[] args)
+    private static int GenerateFont(string root, string[] args)
     {
-        if (args.Length > 3)
+        if (args.Length is < 1 or > 3)
         {
             throw new LocalizerException(
-                "build 最多接受语言、平台和输出 DLL 路径三个参数"
+                "generate-font requires a game ID and optionally accepts a locale and platform"
             );
         }
 
-        var locale = args.Length >= 1 ? ValidateLocale(args[0]) : "zh-CN";
-        var platform = args.Length >= 2 ? NormalizePlatform(args[1]) : "macos";
-        var assemblyPath = PlatformAssembly(root, platform);
-        var localePath = Path.Combine(root, "locales", locale, "strings.json");
-        var outputPath = args.Length >= 3
-            ? Path.GetFullPath(args[2], Environment.CurrentDirectory)
-            : Path.Combine(
-                root,
-                "dist",
-                locale,
-                platform,
-                "Assembly-CSharp.dll"
+        var profile = GameProfile.Load(root, args[0]);
+        var locale = args.Length >= 2
+            ? ValidateLocale(args[1])
+            : "zh-CN";
+        var platform = profile.ResolvePlatform(
+            args.Length >= 3 ? args[2] : null
+        );
+        var platformProfile = profile.Platforms[platform];
+        var target =
+            platformProfile.TextMeshProFont
+            ?? throw new LocalizerException(
+                $"TextMesh Pro font generation is not configured for "
+                    + $"{profile.Id}/{platform}"
             );
+        var paths = new GamePaths(root, profile, platform);
 
-        var catalog = CatalogReader.Build(assemblyPath);
+        var catalog = TranslationReader.Read(paths.CatalogPath);
+        var translations = TranslationReader.Read(
+            paths.LocaleStringsPath(locale)
+        );
+        TranslationValidator.ValidateProtectedStrings(
+            profile,
+            catalog,
+            translations
+        );
+        TranslationValidator.ValidateCatalogEntries(
+            "Assembly",
+            catalog,
+            translations
+        );
+        var requiredTexts = catalog.Values
+            .Concat(translations.Values)
+            .ToList();
+
+        if (platformProfile.UnityTextAssets.Count != 0)
+        {
+            var unityCatalog = TranslationReader.Read(
+                paths.UnityCatalogPath
+            );
+            var unityTranslations = TranslationReader.Read(
+                paths.LocaleUnityStringsPath(locale)
+            );
+            TranslationValidator.ValidateCatalogEntries(
+                "Unity text",
+                unityCatalog,
+                unityTranslations
+            );
+            requiredTexts.AddRange(unityCatalog.Values);
+            requiredTexts.AddRange(unityTranslations.Values);
+        }
+
+        var result = TextMeshProFontGenerator.Generate(
+            paths.SourceAssetPath(target.AssetFile),
+            paths.UnityFontPath(locale),
+            paths.TextMeshProFontMetricsPath(locale),
+            paths.TextMeshProFontAtlasPath(locale),
+            paths.UnityClassDatabasePath,
+            paths.ManagedDirectory,
+            target,
+            requiredTexts
+        );
+        Console.WriteLine(
+            $"{profile.Id}/{platform}/{locale}: preserved "
+                + $"{result.SourceGlyphCount} original glyphs and generated "
+                + $"{result.GeneratedGlyphCount} glyphs"
+        );
+        Console.WriteLine(
+            $"TextMesh Pro font: {result.GlyphCount} glyphs, "
+                + $"{result.AtlasWidth}x{result.AtlasHeight}"
+        );
+        Console.WriteLine(
+            $"Metrics: {paths.TextMeshProFontMetricsPath(locale)}"
+        );
+        Console.WriteLine($"SHA-256: {result.MetricsSha256}");
+        Console.WriteLine(
+            $"Atlas: {paths.TextMeshProFontAtlasPath(locale)}"
+        );
+        Console.WriteLine($"SHA-256: {result.AtlasSha256}");
+        return 0;
+    }
+
+    private static int Build(string root, string[] args)
+    {
+        if (args.Length is < 1 or > 4)
+        {
+            throw new LocalizerException(
+                "build requires a game ID and optionally accepts a locale, platform, and output DLL path"
+            );
+        }
+
+        var profile = GameProfile.Load(root, args[0]);
+        if (!profile.BuildEnabled)
+        {
+            throw new LocalizerException(
+                $"Complete patch builds are not enabled for {profile.DisplayName}"
+            );
+        }
+
+        var locale = args.Length >= 2 ? ValidateLocale(args[1]) : "zh-CN";
+        var platform = profile.ResolvePlatform(args.Length >= 3 ? args[2] : null);
+        if (!profile.Platforms[platform].HasPatchTargets)
+        {
+            throw new LocalizerException(
+                $"Patch targets are not configured for "
+                    + $"{profile.Id}/{platform}"
+            );
+        }
+
+        var paths = new GamePaths(root, profile, platform);
+        var localePath = paths.LocaleStringsPath(locale);
+        var outputPath = args.Length >= 4
+            ? Path.GetFullPath(args[3], Environment.CurrentDirectory)
+            : paths.DistAssemblyPath(locale);
+
+        var catalog = CatalogReader.Build(paths.AssemblyPath);
         var translations = TranslationReader.Read(localePath);
+        TranslationValidator.ValidateProtectedStrings(
+            profile,
+            catalog.Strings,
+            translations
+        );
+        var unityTextAssets =
+            profile.Platforms[platform].UnityTextAssets;
+        UnityTextCatalog? unityCatalog = null;
+        IReadOnlyDictionary<string, string> unityTranslations =
+            new SortedDictionary<string, string>(
+                StringComparer.Ordinal
+            );
+        if (unityTextAssets.Count != 0)
+        {
+            unityCatalog = UnityTextCatalogReader.Build(
+                paths.DataDirectory,
+                paths.ManagedDirectory,
+                paths.UnityClassDatabasePath,
+                unityTextAssets
+            );
+            unityTranslations = TranslationReader.Read(
+                paths.LocaleUnityStringsPath(locale)
+            );
+            TranslationValidator.ValidateCatalogEntries(
+                "Unity text",
+                unityCatalog.Strings,
+                unityTranslations
+            );
+        }
+
         var result = AssemblyRewriter.Rewrite(
-            assemblyPath,
+            paths.AssemblyPath,
             outputPath,
             catalog.Strings,
             translations
         );
 
         Console.WriteLine(
-            $"{platform}/{locale}: 已回写 {result.TranslatedStringCount} 条译文，"
-                + $"替换 {result.ReplacementCount} 处 ldstr"
+            $"{profile.Id}/{platform}/{locale}: "
+                + $"wrote {result.TranslatedStringCount} translated strings and "
+                + $"replaced {result.ReplacementCount} ldstr instructions"
         );
-        Console.WriteLine($"程序集验证：{result.LiteralCount} 处 ldstr");
-        Console.WriteLine($"输出：{outputPath}");
-        Console.WriteLine($"SHA-256：{result.Sha256}");
+        Console.WriteLine($"Assembly verification: {result.LiteralCount} ldstr instructions");
+        Console.WriteLine($"Output: {outputPath}");
+        Console.WriteLine($"SHA-256: {result.Sha256}");
 
-        var fontPath = Path.Combine(root, "assets", "fonts", $"{locale}.ttf");
-        if (File.Exists(fontPath))
+        var fontTarget = profile.Platforms[platform].UnityFont;
+        if (fontTarget is not null)
         {
             var outputDirectory = Path.GetDirectoryName(outputPath)!;
             var assetsOutputPath = Path.Combine(
                 outputDirectory,
-                "sharedassets0.assets"
+                fontTarget.AssetFile
             );
             var fontResult = UnityFontRewriter.Rewrite(
-                Path.Combine(
-                    PlatformDataDirectory(root, platform),
-                    "sharedassets0.assets"
-                ),
+                paths.SourceAssetPath(fontTarget.AssetFile),
                 assetsOutputPath,
-                fontPath,
-                Path.Combine(root, "assets", "classdata.tpk")
+                paths.UnityFontPath(locale),
+                paths.UnityClassDatabasePath,
+                fontTarget.PathId
             );
             Console.WriteLine(
-                $"字体：{fontResult.FontName} "
+                $"Font: {fontResult.FontName} "
                     + $"{fontResult.OriginalFontBytes} -> {fontResult.NewFontBytes} bytes"
             );
-            Console.WriteLine($"输出：{assetsOutputPath}");
-            Console.WriteLine($"SHA-256：{fontResult.Sha256}");
+            Console.WriteLine($"Output: {assetsOutputPath}");
+            Console.WriteLine($"SHA-256: {fontResult.Sha256}");
+        }
+
+        var textMeshProFontTarget =
+            profile.Platforms[platform].TextMeshProFont;
+        if (textMeshProFontTarget is not null)
+        {
+            var outputDirectory = Path.GetDirectoryName(outputPath)!;
+            var assetsOutputPath = Path.Combine(
+                outputDirectory,
+                textMeshProFontTarget.AssetFile
+            );
+            var textMeshProFontResult = TextMeshProFontRewriter.Rewrite(
+                paths.SourceAssetPath(textMeshProFontTarget.AssetFile),
+                assetsOutputPath,
+                paths.TextMeshProFontMetricsPath(locale),
+                paths.TextMeshProFontAtlasPath(locale),
+                paths.UnityClassDatabasePath,
+                paths.ManagedDirectory,
+                textMeshProFontTarget,
+                translations.Values.Concat(
+                    unityTranslations.Values
+                )
+            );
+            Console.WriteLine(
+                $"TextMesh Pro font: "
+                    + $"{textMeshProFontResult.GlyphCount} glyphs, "
+                    + $"{textMeshProFontResult.AtlasWidth}x"
+                    + $"{textMeshProFontResult.AtlasHeight}"
+            );
+            Console.WriteLine($"Output: {assetsOutputPath}");
+            Console.WriteLine(
+                $"SHA-256: {textMeshProFontResult.Sha256}"
+            );
+        }
+
+        if (unityCatalog is not null)
+        {
+            foreach (var assetFile in unityTextAssets)
+            {
+                var selectedTranslations =
+                    UnityTextAssetRewriter.SelectTranslations(
+                        assetFile,
+                        unityTranslations
+                    );
+                if (selectedTranslations.Count == 0)
+                {
+                    continue;
+                }
+
+                var assetsOutputPath = paths.DistAssetPath(
+                    locale,
+                    assetFile
+                );
+                if (args.Length >= 4)
+                {
+                    assetsOutputPath = Path.Combine(
+                        Path.GetDirectoryName(outputPath)!,
+                        assetFile
+                    );
+                }
+
+                var unityTextResult =
+                    UnityTextAssetRewriter.Rewrite(
+                        paths.SourceAssetPath(assetFile),
+                        assetsOutputPath,
+                        assetFile,
+                        paths.ManagedDirectory,
+                        paths.UnityClassDatabasePath,
+                        unityCatalog.Strings,
+                        selectedTranslations
+                    );
+                Console.WriteLine(
+                    $"Unity text: {assetFile}, "
+                        + $"{unityTextResult.ReplacementCount} replacements"
+                );
+                Console.WriteLine($"Output: {assetsOutputPath}");
+                Console.WriteLine(
+                    $"SHA-256: {unityTextResult.Sha256}"
+                );
+            }
         }
         return 0;
     }
@@ -226,98 +535,20 @@ static class LocalizerApp
     {
         Console.WriteLine(
             """
-            用法：
-              dotnet run --project Localizer.csproj --artifacts-path work/build -- extract [Assembly-CSharp.dll] [输出 JSON]
-              dotnet run --project Localizer.csproj --artifacts-path work/build -- check   [Assembly-CSharp.dll] [输出 JSON]
-              dotnet run --project Localizer.csproj --artifacts-path work/build -- verify
-              dotnet run --project Localizer.csproj --artifacts-path work/build -- usage <字符串 ID> [macos|windows|linux]
-              dotnet run --project Localizer.csproj --artifacts-path work/build -- build [语言] [macos|windows|linux] [输出 DLL]
+            Usage:
+              dotnet run --project src/Localizer.csproj -- extract       <game ID> [platform] [output JSON]
+              dotnet run --project src/Localizer.csproj -- check         <game ID> [catalog JSON]
+              dotnet run --project src/Localizer.csproj -- verify        <game ID>
+              dotnet run --project src/Localizer.csproj -- usage         <game ID> <string ID> [platform]
+              dotnet run --project src/Localizer.csproj -- generate-font <game ID> [locale] [platform]
+              dotnet run --project src/Localizer.csproj -- build         <game ID> [locale] [platform] [output DLL]
 
-            不提供路径时，extract/check 默认使用 work/originals/macos 下的 DLL，
-            输出为 catalog/strings.json。build 默认生成 zh-CN/macos 补丁到 dist。
+            check always uses default_platform. Other commands use it when the platform is omitted.
+            The locale defaults to zh-CN.
+            Original files belong under work/originals/<game ID>/<platform>/; the tool discovers the Unity Data directory automatically.
             """
         );
         return 0;
-    }
-
-    private static (string AssemblyPath, string OutputPath) ResolvePaths(
-        string root,
-        string[] args
-    )
-    {
-        if (args.Length > 2)
-        {
-            throw new LocalizerException("extract/check 最多接受 DLL 路径和输出路径两个参数");
-        }
-
-        var assemblyPath = args.Length >= 1
-            ? Path.GetFullPath(args[0], Environment.CurrentDirectory)
-            : DefaultMacAssembly(root);
-        var outputPath = args.Length >= 2
-            ? Path.GetFullPath(args[1], Environment.CurrentDirectory)
-            : Path.Combine(root, "catalog", "strings.json");
-        return (assemblyPath, outputPath);
-    }
-
-    private static string DefaultMacAssembly(string root) =>
-        Path.Combine(
-            root,
-            "work",
-            "originals",
-            "macos",
-            "emily is away.app",
-            "Contents",
-            "Resources",
-            "Data",
-            "Managed",
-            "Assembly-CSharp.dll"
-        );
-
-    private static string PlatformAssembly(string root, string platform) =>
-        platform switch
-        {
-            "macos" => DefaultMacAssembly(root),
-            "windows" or "linux" => Path.Combine(
-                root,
-                "work",
-                "originals",
-                platform,
-                "emily is away_Data",
-                "Managed",
-                "Assembly-CSharp.dll"
-            ),
-            _ => throw new LocalizerException($"不支持的平台：{platform}"),
-        };
-
-    private static string PlatformDataDirectory(string root, string platform) =>
-        platform switch
-        {
-            "macos" => Path.Combine(
-                root,
-                "work",
-                "originals",
-                "macos",
-                "emily is away.app",
-                "Contents",
-                "Resources",
-                "Data"
-            ),
-            "windows" or "linux" => Path.Combine(
-                root,
-                "work",
-                "originals",
-                platform,
-                "emily is away_Data"
-            ),
-            _ => throw new LocalizerException($"不支持的平台：{platform}"),
-        };
-
-    private static string NormalizePlatform(string platform)
-    {
-        var normalized = platform.ToLowerInvariant();
-        return normalized is "macos" or "windows" or "linux"
-            ? normalized
-            : throw new LocalizerException($"不支持的平台：{platform}");
     }
 
     private static string ValidateLocale(string locale)
@@ -332,7 +563,7 @@ static class LocalizerApp
             )
         )
         {
-            throw new LocalizerException($"语言代码无效：{locale}");
+            throw new LocalizerException($"Invalid locale: {locale}");
         }
 
         return locale;
@@ -349,13 +580,14 @@ static class LocalizerApp
             if (
                 Directory.Exists(Path.Combine(candidate, "work", "originals"))
                 && Directory.Exists(Path.Combine(candidate, "catalog"))
+                && Directory.Exists(Path.Combine(candidate, "profiles"))
             )
             {
                 return candidate;
             }
         }
 
-        throw new LocalizerException("找不到项目根目录，请从仓库目录运行工具");
+        throw new LocalizerException("Project root not found; run the tool from the repository directory");
     }
 
     private static IEnumerable<string> ProjectRootCandidates()
@@ -366,6 +598,11 @@ static class LocalizerApp
         if (!string.IsNullOrEmpty(sourceDirectory))
         {
             yield return Path.GetFullPath(sourceDirectory);
+            var parentDirectory = Directory.GetParent(sourceDirectory);
+            if (parentDirectory is not null)
+            {
+                yield return parentDirectory.FullName;
+            }
         }
     }
 
@@ -409,7 +646,7 @@ static class LocalizerApp
         var directory = Path.GetDirectoryName(path);
         if (string.IsNullOrEmpty(directory))
         {
-            throw new LocalizerException($"输出路径无效：{path}");
+            throw new LocalizerException($"Invalid output path: {path}");
         }
 
         Directory.CreateDirectory(directory);
@@ -425,7 +662,7 @@ static class CatalogReader
     {
         if (!File.Exists(assemblyPath))
         {
-            throw new LocalizerException($"DLL 不存在：{assemblyPath}");
+            throw new LocalizerException($"DLL not found: {assemblyPath}");
         }
 
         var assembly = File.ReadAllBytes(assemblyPath);
@@ -457,7 +694,7 @@ static class TranslationReader
     {
         if (!File.Exists(path))
         {
-            throw new LocalizerException($"翻译文件不存在：{path}");
+            throw new LocalizerException($"Translation file not found: {path}");
         }
 
         using var document = JsonDocument.Parse(
@@ -470,7 +707,7 @@ static class TranslationReader
         );
         if (document.RootElement.ValueKind != JsonValueKind.Object)
         {
-            throw new LocalizerException("翻译文件根节点必须是 JSON 对象");
+            throw new LocalizerException("Translation file root must be a JSON object");
         }
 
         if (
@@ -478,7 +715,7 @@ static class TranslationReader
             || stringsElement.ValueKind != JsonValueKind.Object
         )
         {
-            throw new LocalizerException("翻译文件必须包含 strings 对象");
+            throw new LocalizerException("Translation file must contain a strings object");
         }
 
         var translations = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -486,12 +723,12 @@ static class TranslationReader
         {
             if (property.Value.ValueKind != JsonValueKind.String)
             {
-                throw new LocalizerException($"译文必须是字符串：{property.Name}");
+                throw new LocalizerException($"Translation value must be a string: {property.Name}");
             }
 
             if (!translations.TryAdd(property.Name, property.Value.GetString()!))
             {
-                throw new LocalizerException($"重复的翻译 ID：{property.Name}");
+                throw new LocalizerException($"Duplicate translation ID: {property.Name}");
             }
         }
 
@@ -499,285 +736,57 @@ static class TranslationReader
     }
 }
 
-static class UnityFontRewriter
+static class TranslationValidator
 {
-    private const long FontPathId = 38;
-
-    public static FontRewriteResult Rewrite(
-        string sourcePath,
-        string outputPath,
-        string fontPath,
-        string classPackagePath
+    public static void ValidateProtectedStrings(
+        GameProfile profile,
+        IReadOnlyDictionary<string, string> sourceStrings,
+        IReadOnlyDictionary<string, string> translations
     )
     {
-        sourcePath = Path.GetFullPath(sourcePath);
-        outputPath = Path.GetFullPath(outputPath);
-        fontPath = Path.GetFullPath(fontPath);
-        classPackagePath = Path.GetFullPath(classPackagePath);
-        if (string.Equals(sourcePath, outputPath, StringComparison.OrdinalIgnoreCase))
+        foreach (var id in profile.ProtectedStringIds)
         {
-            throw new LocalizerException("拒绝原地覆盖原版 Unity 资源");
-        }
-
-        if (!File.Exists(classPackagePath))
-        {
-            throw new LocalizerException($"类数据库不存在：{classPackagePath}");
-        }
-
-        if (!File.Exists(fontPath))
-        {
-            throw new LocalizerException($"字体文件不存在：{fontPath}");
-        }
-
-        var fontBytes = File.ReadAllBytes(fontPath);
-        if (!IsSupportedFont(fontBytes))
-        {
-            throw new LocalizerException("字体不是有效的 TTF/OTF 文件");
-        }
-
-        var outputDirectory = Path.GetDirectoryName(outputPath);
-        if (string.IsNullOrEmpty(outputDirectory))
-        {
-            throw new LocalizerException($"输出 Unity 资源路径无效：{outputPath}");
-        }
-
-        Directory.CreateDirectory(outputDirectory);
-        var temporaryPath =
-            outputPath + $".{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
-        var originalFontBytes = 0;
-        var fontName = "";
-        try
-        {
-            var manager = new AssetsManager();
-            try
+            if (!sourceStrings.TryGetValue(id, out var sourceText))
             {
-                manager.LoadClassPackage(classPackagePath);
-                var fileInstance = manager.LoadAssetsFile(sourcePath, false);
-                var assetsFile = fileInstance.file;
-                manager.LoadClassDatabaseFromPackage(
-                    assetsFile.Metadata.UnityVersion
+                throw new LocalizerException(
+                    $"Protected string ID is not in the catalog: {profile.Id}/{id}"
                 );
-                var fontInfo = assetsFile.GetAssetInfo(FontPathId);
-                if (
-                    fontInfo is null
-                    || fontInfo.TypeId != (int)AssetClassID.Font
+            }
+
+            if (
+                translations.TryGetValue(id, out var translatedText)
+                && !string.Equals(
+                    sourceText,
+                    translatedText,
+                    StringComparison.Ordinal
                 )
-                {
-                    throw new LocalizerException(
-                        $"PathID {FontPathId} 不是预期的 Unity Font 资源"
-                    );
-                }
-
-                var template = manager.GetTemplateBaseField(fileInstance, fontInfo);
-                PrepareFontTemplate(template);
-                var baseField = ReadWithTemplate(
-                    manager,
-                    fileInstance,
-                    fontInfo,
-                    template
+            )
+            {
+                throw new LocalizerException(
+                    $"Protected runtime string must remain unchanged: {id}"
                 );
-                var fontData = baseField["m_FontData.Array"];
-                if (
-                    fontData.IsDummy
-                    || fontData.TemplateField.ValueType
-                        != AssetValueType.ByteArray
-                )
-                {
-                    throw new LocalizerException(
-                        "Unity Font 缺少 m_FontData.Array"
-                    );
-                }
-
-                fontName = baseField["m_Name"].AsString;
-                originalFontBytes = fontData.AsByteArray.Length;
-                fontData.AsByteArray = fontBytes;
-                fontInfo.SetNewData(baseField);
-                using var writer = new AssetsFileWriter(temporaryPath);
-                assetsFile.Write(writer);
-            }
-            finally
-            {
-                manager.UnloadAllAssetsFiles(true);
-            }
-
-            ValidateOutput(
-                sourcePath,
-                temporaryPath,
-                classPackagePath,
-                fontBytes
-            );
-            File.Move(temporaryPath, outputPath, true);
-        }
-        finally
-        {
-            if (File.Exists(temporaryPath))
-            {
-                File.Delete(temporaryPath);
             }
         }
-
-        var outputBytes = File.ReadAllBytes(outputPath);
-        return new FontRewriteResult(
-            fontName,
-            originalFontBytes,
-            fontBytes.Length,
-            Convert.ToHexString(SHA256.HashData(outputBytes)).ToLowerInvariant()
-        );
     }
 
-    private static void PrepareFontTemplate(AssetTypeTemplateField template)
-    {
-        var fontData = template.Children.SingleOrDefault(
-            field => field.Name == "m_FontData"
-        );
-        var array = fontData?.Children.SingleOrDefault(
-            field => field.Name == "Array"
-        );
-        if (array is null)
-        {
-            throw new LocalizerException("Unity Font 模板缺少 m_FontData.Array");
-        }
-
-        array.ValueType = AssetValueType.ByteArray;
-    }
-
-    private static void ValidateOutput(
-        string sourcePath,
-        string outputPath,
-        string classPackagePath,
-        byte[] expectedFont
+    public static void ValidateCatalogEntries(
+        string label,
+        IReadOnlyDictionary<string, string> sourceStrings,
+        IReadOnlyDictionary<string, string> translations
     )
     {
-        var sourceManager = new AssetsManager();
-        var outputManager = new AssetsManager();
-        try
+        var missingIds = translations.Keys.Where(
+            id => !sourceStrings.ContainsKey(id)
+        ).ToArray();
+        if (missingIds.Length != 0)
         {
-            sourceManager.LoadClassPackage(classPackagePath);
-            outputManager.LoadClassPackage(classPackagePath);
-            var sourceInstance = sourceManager.LoadAssetsFile(sourcePath, false);
-            var outputInstance = outputManager.LoadAssetsFile(outputPath, false);
-            sourceManager.LoadClassDatabaseFromPackage(
-                sourceInstance.file.Metadata.UnityVersion
-            );
-            outputManager.LoadClassDatabaseFromPackage(
-                outputInstance.file.Metadata.UnityVersion
-            );
-
-            var sourceInfos = sourceInstance.file.AssetInfos.ToDictionary(
-                info => info.PathId
-            );
-            var outputInfos = outputInstance.file.AssetInfos.ToDictionary(
-                info => info.PathId
-            );
-            if (!sourceInfos.Keys.Order().SequenceEqual(outputInfos.Keys.Order()))
-            {
-                throw new LocalizerException("字体回写后的 Unity 资源集合发生变化");
-            }
-
-            foreach (var (pathId, sourceInfo) in sourceInfos)
-            {
-                var outputInfo = outputInfos[pathId];
-                if (sourceInfo.TypeId != outputInfo.TypeId)
-                {
-                    throw new LocalizerException(
-                        $"字体回写改变了 PathID {pathId} 的类型"
-                    );
-                }
-
-                if (pathId == FontPathId)
-                {
-                    continue;
-                }
-
-                var sourceBytes = ReadRawAsset(
-                    sourcePath,
-                    sourceInstance.file,
-                    sourceInfo
-                );
-                var outputBytes = ReadRawAsset(
-                    outputPath,
-                    outputInstance.file,
-                    outputInfo
-                );
-                if (!sourceBytes.AsSpan().SequenceEqual(outputBytes))
-                {
-                    throw new LocalizerException(
-                        $"字体回写意外改变了 PathID {pathId}"
-                    );
-                }
-            }
-
-            var outputFontInfo = outputInfos[FontPathId];
-            var template = outputManager.GetTemplateBaseField(
-                outputInstance,
-                outputFontInfo
-            );
-            PrepareFontTemplate(template);
-            var outputFont = ReadWithTemplate(
-                outputManager,
-                outputInstance,
-                outputFontInfo,
-                template
-            );
-            var actualFont = outputFont["m_FontData.Array"].AsByteArray;
-            if (!expectedFont.AsSpan().SequenceEqual(actualFont))
-            {
-                throw new LocalizerException("回读的 Unity 字体数据与输入不一致");
-            }
-        }
-        finally
-        {
-            sourceManager.UnloadAllAssetsFiles(true);
-            outputManager.UnloadAllAssetsFiles(true);
-        }
-    }
-
-    private static byte[] ReadRawAsset(
-        string path,
-        AssetsFile file,
-        AssetFileInfo info
-    )
-    {
-        var size = checked((int)info.ByteSize);
-        var bytes = new byte[size];
-        using var stream = File.OpenRead(path);
-        stream.Position = info.GetAbsoluteByteOffset(file);
-        stream.ReadExactly(bytes);
-        return bytes;
-    }
-
-    private static AssetTypeValueField ReadWithTemplate(
-        AssetsManager manager,
-        AssetsFileInstance fileInstance,
-        AssetFileInfo info,
-        AssetTypeTemplateField template
-    )
-    {
-        lock (fileInstance.LockReader)
-        {
-            return template.MakeValue(
-                fileInstance.file.Reader,
-                info.GetAbsoluteByteOffset(fileInstance.file),
-                manager.GetRefTypeManager(fileInstance)
+            throw new LocalizerException(
+                $"{label} translation IDs are not in the catalog: "
+                    + string.Join(", ", missingIds)
             );
         }
     }
-
-    private static bool IsSupportedFont(byte[] bytes) =>
-        bytes.Length >= 12
-        && (
-            bytes.AsSpan(0, 4).SequenceEqual(new byte[] { 0, 1, 0, 0 })
-            || bytes.AsSpan(0, 4).SequenceEqual("OTTO"u8)
-            || bytes.AsSpan(0, 4).SequenceEqual("true"u8)
-        );
 }
-
-readonly record struct FontRewriteResult(
-    string FontName,
-    int OriginalFontBytes,
-    int NewFontBytes,
-    string Sha256
-);
 
 static class CecilAssembly
 {
@@ -861,7 +870,7 @@ static class CecilAssembly
         var directory = Path.GetDirectoryName(Path.GetFullPath(assemblyPath));
         if (string.IsNullOrEmpty(directory))
         {
-            throw new LocalizerException($"DLL 路径无效：{assemblyPath}");
+            throw new LocalizerException($"Invalid DLL path: {assemblyPath}");
         }
 
         var resolver = new DefaultAssemblyResolver();
@@ -912,7 +921,7 @@ static class AssemblyRewriter
         outputPath = Path.GetFullPath(outputPath);
         if (string.Equals(sourcePath, outputPath, StringComparison.OrdinalIgnoreCase))
         {
-            throw new LocalizerException("拒绝原地覆盖原版 DLL");
+            throw new LocalizerException("Refusing to overwrite the original DLL in place");
         }
 
         var translationsBySource = new Dictionary<string, Translation>(
@@ -922,7 +931,7 @@ static class AssemblyRewriter
         {
             if (!sourceStrings.TryGetValue(id, out var sourceText))
             {
-                throw new LocalizerException($"翻译 ID 不在公共目录中：{id}");
+                throw new LocalizerException($"Translation ID is not in the catalog: {id}");
             }
 
             if (
@@ -932,7 +941,7 @@ static class AssemblyRewriter
                 )
             )
             {
-                throw new LocalizerException($"公共目录存在重复原文，无法安全回写：{id}");
+                throw new LocalizerException($"Catalog contains duplicate source text; cannot rewrite safely: {id}");
             }
         }
 
@@ -940,7 +949,7 @@ static class AssemblyRewriter
         using var assembly = CecilAssembly.Read(sourcePath, resolver);
         if (assembly.Name.HasPublicKey)
         {
-            throw new LocalizerException("不支持回写已强名签名的程序集");
+            throw new LocalizerException("Rewriting strong-name-signed assemblies is not supported");
         }
 
         var appliedIds = new HashSet<string>(StringComparer.Ordinal);
@@ -971,7 +980,8 @@ static class AssemblyRewriter
         if (missingIds.Length != 0)
         {
             throw new LocalizerException(
-                "以下译文未在 ldstr 中找到：" + string.Join(", ", missingIds)
+                "The following translations were not found in ldstr instructions: "
+                    + string.Join(", ", missingIds)
             );
         }
 
@@ -979,7 +989,7 @@ static class AssemblyRewriter
         var outputDirectory = Path.GetDirectoryName(outputPath);
         if (string.IsNullOrEmpty(outputDirectory))
         {
-            throw new LocalizerException($"输出 DLL 路径无效：{outputPath}");
+            throw new LocalizerException($"Invalid output DLL path: {outputPath}");
         }
 
         Directory.CreateDirectory(outputDirectory);
@@ -994,7 +1004,7 @@ static class AssemblyRewriter
             var actualStrings = CecilAssembly.ReadLiteralStrings(temporaryPath);
             if (!expectedStrings.SequenceEqual(actualStrings, StringComparer.Ordinal))
             {
-                throw new LocalizerException("回写后的 DLL 文本验证失败");
+                throw new LocalizerException("Rewritten DLL string verification failed");
             }
 
             _ = CatalogReader.Build(temporaryPath);
@@ -1037,7 +1047,7 @@ static class ManagedPeReader
         RequireRange(data, 0, 0x40);
         if (data[0] != (byte)'M' || data[1] != (byte)'Z')
         {
-            throw new LocalizerException("输入文件不是 PE 文件");
+            throw new LocalizerException("Input file is not a PE file");
         }
 
         var peOffset = ToInt(ReadUInt32(data, 0x3C));
@@ -1049,7 +1059,7 @@ static class ManagedPeReader
             || data[peOffset + 3] != 0
         )
         {
-            throw new LocalizerException("缺少 PE 签名");
+            throw new LocalizerException("Missing PE signature");
         }
 
         var coffOffset = peOffset + 4;
@@ -1072,20 +1082,20 @@ static class ManagedPeReader
                 break;
             default:
                 throw new LocalizerException(
-                    $"不支持的 PE 可选头：0x{optionalMagic:X}"
+                    $"Unsupported PE optional header: 0x{optionalMagic:X}"
                 );
         }
 
         if (ReadUInt32(data, directoryCountOffset) <= 14)
         {
-            throw new LocalizerException("PE 文件没有 CLR 数据目录");
+            throw new LocalizerException("PE file has no CLR data directory");
         }
 
         var cliDirectoryOffset = dataDirectoryOffset + 14 * 8;
         var cliRva = ReadUInt32(data, cliDirectoryOffset);
         if (cliRva == 0)
         {
-            throw new LocalizerException("PE 文件不是托管 .NET 程序集");
+            throw new LocalizerException("PE file is not a managed .NET assembly");
         }
 
         var sections = new List<PeSection>(sectionCount);
@@ -1107,7 +1117,7 @@ static class ManagedPeReader
         var cliOffset = RvaToFileOffset(cliRva, sections);
         if (ReadUInt32(data, cliOffset) < 0x48)
         {
-            throw new LocalizerException("CLR 头不完整");
+            throw new LocalizerException("Incomplete CLR header");
         }
 
         var metadataRva = ReadUInt32(data, cliOffset + 8);
@@ -1120,7 +1130,7 @@ static class ManagedPeReader
             || data[metadataOffset + 3] != (byte)'B'
         )
         {
-            throw new LocalizerException("缺少 CLR 元数据签名");
+            throw new LocalizerException("Missing CLR metadata signature");
         }
 
         var versionLength = ToInt(ReadUInt32(data, metadataOffset + 12));
@@ -1147,7 +1157,7 @@ static class ManagedPeReader
 
         if (!streams.TryGetValue("#US", out var userStrings))
         {
-            throw new LocalizerException("程序集没有 #US 字符串堆");
+            throw new LocalizerException("Assembly has no #US string heap");
         }
 
         RequireRange(data, userStrings.Offset, userStrings.Size);
@@ -1168,13 +1178,13 @@ static class ManagedPeReader
             var delta = rva - section.VirtualAddress;
             if (delta >= section.RawSize)
             {
-                throw new LocalizerException($"RVA 0x{rva:X} 没有文件数据");
+                throw new LocalizerException($"RVA 0x{rva:X} has no file data");
             }
 
             return ToInt(checked(section.RawOffset + delta));
         }
 
-        throw new LocalizerException($"RVA 0x{rva:X} 不在任何 PE 节区中");
+        throw new LocalizerException($"RVA 0x{rva:X} is not in any PE section");
     }
 
     private static ushort ReadUInt16(byte[] data, int offset)
@@ -1199,14 +1209,14 @@ static class ManagedPeReader
             }
         }
 
-        throw new LocalizerException("CLR 流名称没有终止符");
+        throw new LocalizerException("CLR stream name is not null-terminated");
     }
 
     private static void RequireRange(byte[] data, int offset, int size)
     {
         if (offset < 0 || size < 0 || offset > data.Length - size)
         {
-            throw new LocalizerException($"文件在 0x{offset:X} 处意外结束");
+            throw new LocalizerException($"Unexpected end of file at 0x{offset:X}");
         }
     }
 
@@ -1228,7 +1238,7 @@ static class UserStringReader
     {
         if (heap.Length == 0 || heap[0] != 0)
         {
-            throw new LocalizerException("#US 字符串堆没有保留零字节");
+            throw new LocalizerException("#US string heap is missing its reserved zero byte");
         }
 
         var strings = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -1243,27 +1253,27 @@ static class UserStringReader
             var (payloadSize, prefixSize) = ReadCompressedUInt(heap, offset);
             if (payloadSize == 0)
             {
-                throw new LocalizerException($"#US+0x{offset:X} 是无效空记录");
+                throw new LocalizerException($"#US+0x{offset:X} is an invalid empty record");
             }
 
             var payloadStart = checked(offset + prefixSize);
             var payloadEnd = checked(payloadStart + payloadSize);
             if (payloadEnd > heap.Length)
             {
-                throw new LocalizerException($"#US+0x{offset:X} 记录不完整");
+                throw new LocalizerException($"#US+0x{offset:X} record is truncated");
             }
 
             var textByteCount = payloadSize - 1;
             if (textByteCount % 2 != 0)
             {
-                throw new LocalizerException($"#US+0x{offset:X} 的 UTF-16 字节数为奇数");
+                throw new LocalizerException($"#US+0x{offset:X} has an odd UTF-16 byte count");
             }
 
             var text = Encoding.Unicode.GetString(heap, payloadStart, textByteCount);
             var id = $"us_{offset:X8}";
             if (!strings.TryAdd(id, text))
             {
-                throw new LocalizerException($"重复字符串 ID：{id}");
+                throw new LocalizerException($"Duplicate string ID: {id}");
             }
 
             offset = payloadEnd;
@@ -1276,7 +1286,7 @@ static class UserStringReader
     {
         if (offset >= data.Length)
         {
-            throw new LocalizerException("压缩整数不完整");
+            throw new LocalizerException("Truncated compressed integer");
         }
 
         var first = data[offset];
@@ -1302,14 +1312,14 @@ static class UserStringReader
             return (value, 4);
         }
 
-        throw new LocalizerException($"#US+0x{offset:X} 的压缩整数无效");
+        throw new LocalizerException($"Invalid compressed integer at #US+0x{offset:X}");
     }
 
     private static void RequireAvailable(byte[] data, int offset, int size)
     {
         if (offset < 0 || size < 0 || offset > data.Length - size)
         {
-            throw new LocalizerException("压缩整数不完整");
+            throw new LocalizerException("Truncated compressed integer");
         }
     }
 

@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "id": "emily-is-away-too",
+  "display_name": "Emily Is Away Too",
+  "build_enabled": true,
+  "default_platform": "macos",
+  "protected_string_ids": [
+    "us_00003045",
+    "us_0000304F",
+    "us_0008A757",
+    "us_0008A761",
+    "us_0008A76F",
+    "us_0008A779",
+    "us_0008A787",
+    "us_0008A795"
+  ],
+  "platforms": {
+    "macos": {
+      "text_mesh_pro_font": {
+        "asset_file": "resources.assets",
+        "font_asset_path_id": 417,
+        "atlas_path_id": 169,
+        "material_path_id": 16
+      },
+      "unity_text_assets": [
+        "level0",
+        "level1",
+        "level2",
+        "level3",
+        "level4"
+      ]
+    },
+    "windows": {
+      "text_mesh_pro_font": {
+        "asset_file": "resources.assets",
+        "font_asset_path_id": 417,
+        "atlas_path_id": 169,
+        "material_path_id": 16
+      },
+      "unity_text_assets": [
+        "level0",
+        "level1",
+        "level2",
+        "level3",
+        "level4"
+      ]
+    },
+    "linux": {
+      "text_mesh_pro_font": {
+        "asset_file": "resources.assets",
+        "font_asset_path_id": 417,
+        "atlas_path_id": 169,
+        "material_path_id": 16
+      },
+      "unity_text_assets": [
+        "level0",
+        "level1",
+        "level2",
+        "level3",
+        "level4"
+      ]
+    }
+  }
+}
